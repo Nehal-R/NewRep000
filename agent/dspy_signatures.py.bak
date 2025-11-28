@@ -1,0 +1,141 @@
+﻿"""
+DSPy Signatures and modules for the assignment — robust version.
+
+This file:
+- Tries to configure DSPy + local Ollama, but handles connection errors gracefully.
+- Provides RouterSignature and RouterModule.
+- Provides a train/eval routine that falls back if dspy.metrics is not present.
+"""
+
+import os
+
+# Lazy import dspy so we can catch missing packages or remote errors
+try:
+    import dspy
+    DSPY_AVAILABLE = True
+except Exception:
+    dspy = None
+    DSPY_AVAILABLE = False
+
+def configure_local_lm():
+    """
+    Configure a local LM for DSPy. Expects Ollama running at http://localhost:11434.
+    If not available, raise a clear exception to be caught by callers.
+    """
+    if not DSPY_AVAILABLE:
+        raise RuntimeError("DSPy not installed in venv.")
+    try:
+        # Best-effort: create a local dspy LM config for Ollama (no api_key)
+        lm = dspy.LM("ollama_chat/phi3.5:latest", api_base="http://localhost:11434", api_key="")
+        dspy.configure(lm=lm)
+    except Exception as e:
+        # Re-raise with extra context
+        raise RuntimeError(f"Could not configure local LM (Ollama?) - {e}")
+
+class RouterSignature(dspy.Signature) if DSPY_AVAILABLE else object:
+    pass
+
+if DSPY_AVAILABLE:
+    class RouterSignature(dspy.Signature):
+        question = dspy.InputField(desc="User natural language question")
+        label = dspy.OutputField(desc="One of: 'rag', 'sql', 'hybrid'")
+
+    class RouterModule(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.predict = dspy.Predict(RouterSignature)
+
+        def __call__(self, question: str) -> str:
+            pred = self.predict(question=question)
+            # Normalize & fallback
+            if not getattr(pred, "label", None):
+                return "hybrid"
+            return pred.label.strip().lower()
+
+    def get_dspy_router_or_none():
+        """
+        Try to return an instantiated RouterModule.
+        If anything fails (no DSPy, no Ollama, network error), return None.
+        """
+        try:
+            configure_local_lm()  # may raise if Ollama not running
+            return RouterModule()
+        except Exception as e:
+            print(f"[dspy_signatures] DSPy router unavailable: {e}")
+            return None
+
+    # Small helper: compatibility for metric attribute differences across dspy versions
+    def get_accuracy_metric():
+        # If dspy.metrics exists and has accuracy, use it
+        try:
+            if hasattr(dspy, "metrics") and hasattr(dspy.metrics, "accuracy"):
+                return dspy.metrics.accuracy
+        except Exception:
+            pass
+        # Otherwise, provide a tiny compatibility wrapper
+        def accuracy(preds, targets):
+            correct = sum(1 for p, t in zip(preds, targets) if p == t)
+            return correct / max(1, len(targets))
+        return accuracy
+
+    def train_and_evaluate_router():
+        """
+        Tiny train/eval pipeline. Prints baseline and (attempted) optimized accuracy.
+        If DSPy or Ollama are not available, it will print a message and exit cleanly.
+        """
+        router = RouterModule()
+        # tiny dataset
+        train_examples = [
+            dspy.Example(question="According to the product policy, how many days can I return unopened beverages?", label="rag").with_inputs("question"),
+            dspy.Example(question="Top 3 products by revenue all time", label="sql").with_inputs("question"),
+            dspy.Example(question="Which category had the highest quantity sold during Summer Beverages 1997?", label="hybrid").with_inputs("question"),
+        ]
+        eval_examples = [
+            dspy.Example(question="What is the return window for unopened beverages?", label="rag").with_inputs("question"),
+            dspy.Example(question="Who is the top customer by gross margin in 1997?", label="hybrid").with_inputs("question"),
+        ]
+
+        def accuracy_on(mod, data):
+            preds = []
+            targets = []
+            for ex in data:
+                try:
+                    pred_label = mod(ex.question)
+                except Exception as e:
+                    pred_label = "hybrid"
+                preds.append(pred_label)
+                targets.append(ex.label)
+            metric = get_accuracy_metric()
+            return metric(preds, targets)
+
+        try:
+            baseline_acc = accuracy_on(router, eval_examples)
+            print("[dspy_signatures] Baseline router accuracy:", baseline_acc)
+        except Exception as e:
+            print("[dspy_signatures] Could not compute baseline accuracy:", e)
+            return
+
+        # Try to optimize (best effort). If dspy lacks BootstrapFewShot or fails, skip.
+        try:
+            optimizer = getattr(dspy, "BootstrapFewShot", None)
+            if optimizer is None:
+                print("[dspy_signatures] DSPy optimizer not available; skipping optimization.")
+                return
+            optimized_router = optimizer.compile(RouterModule(), train_examples, eval_examples)
+            optimized_acc = accuracy_on(optimized_router, eval_examples)
+            print("[dspy_signatures] Optimized router accuracy:", optimized_acc)
+        except Exception as e:
+            print("[dspy_signatures] DSPy optimization skipped due to error:", e)
+
+else:
+    # DSPy not installed: provide a stub get_dspy_router_or_none
+    def get_dspy_router_or_none():
+        print("[dspy_signatures] DSPy not installed; returning None router.")
+        return None
+
+    def train_and_evaluate_router():
+        print("[dspy_signatures] DSPy not installed locally; cannot train/evaluate.")
+
+if __name__ == "__main__":
+    # Running this script will attempt to train & evaluate only if DSPy is present.
+    train_and_evaluate_router()
